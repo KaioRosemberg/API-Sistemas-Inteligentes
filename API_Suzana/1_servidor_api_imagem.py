@@ -4,7 +4,6 @@ from http.client import HTTPException as ErroDeConexao
 from importlib import import_module
 from io import BytesIO
 from pathlib import Path
-from urllib.request import urlopen
 
 import joblib
 import numpy as np
@@ -12,6 +11,8 @@ import pytesseract
 from fastapi import FastAPI, HTTPException
 from PIL import Image
 from pydantic import BaseModel, ConfigDict
+
+from baixar_imagem import baixar_imagem
 
 extrator = import_module("1_extrair_features")
 
@@ -59,8 +60,7 @@ class Predicao(BaseModel):
 def obter_bytes(fonte: str) -> bytes:
     if fonte.startswith(("http://", "https://")):
         try:
-            with urlopen(fonte, timeout=10) as resposta:
-                dados = resposta.read(LIMITE_BYTES + 1)
+            dados = baixar_imagem(fonte, LIMITE_BYTES)
         except (OSError, ValueError, ErroDeConexao) as erro:
             raise HTTPException(400, "Não foi possível baixar a imagem da URL.") from erro
     else:
@@ -111,7 +111,7 @@ def prever_documento(entrada: Entrada) -> Predicao:
     except extrator.ImagemInvalida as erro:
         raise HTTPException(400, str(erro)) from erro
     except pytesseract.TesseractNotFoundError as erro:
-        raise HTTPException(503, "Instale o Tesseract OCR conforme o 1_README.md.") from erro
+        raise HTTPException(503, "Instale o Tesseract OCR para usar a rota /predict.") from erro
     except pytesseract.TesseractError as erro:
         raise HTTPException(503, "O Tesseract falhou. Confira a instalação e a pasta 1_tessdata.") from erro
     except RuntimeError as erro:
@@ -122,5 +122,20 @@ def prever_documento(entrada: Entrada) -> Predicao:
     probabilidades = pipeline.predict_proba(tabela)[0]
     # A decisão usa os pesos do treino. A resposta usa a probabilidade da classe escolhida.
     indice = int(np.argmax(probabilidades * modelo_salvo["pesos_decisao"]))
+    # Exige algum indício de identidade antes de aceitar uma classe de RG.
+    campos_rg = [
+        "texto_titulo_identidade_flexivel",
+        "termo_identidade_nacional",
+        "ocr_registro_geral",
+        "texto_instituto_identificacao",
+    ]
+    sinais = tabela.iloc[0]
+    tem_indicio_rg = sinais[campos_rg].any() or (
+        sinais["ocr_filiacao"] and sinais["ocr_naturalidade"]
+    )
+    if not tem_indicio_rg:
+        classe_invalida = modelo_salvo["classes"].index("Invalido")
+        indice = int(np.flatnonzero(pipeline.classes_ == classe_invalida)[0])
+
     classe = int(pipeline.classes_[indice])
     return Predicao(doc=modelo_salvo["classes"][classe], confidence=float(probabilidades[indice]))
