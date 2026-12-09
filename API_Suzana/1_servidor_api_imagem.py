@@ -25,9 +25,11 @@ app = FastAPI(
     description=(
         "Classifica RG antigo, RG novo e documentos inválidos. "
         "O modo texto utiliza o modelo da primeira etapa (OCR e Árvore de Decisão); "
-        "o modo imagem utiliza o MobileNetV2; o modo ambos retorna as duas previsões."
+        "o modo imagem utiliza o MobileNetV2; o modo ambos retorna as duas previsões. "
+        "Na política de revisão, a ausência de indícios no OCR gera um aviso, sem alterar a classe. "
+        "A classificação não comprova a autenticidade do documento."
     ),
-    version="0.2.0",
+    version="0.2.1",
 )
 PASTA_PROJETO = Path(__file__).resolve().parent
 LIMITE_BYTES = 10 * 1024 * 1024
@@ -66,6 +68,7 @@ class Entrada(BaseModel):
 
 class EntradaPredicao(Entrada):
     modo: Literal["texto", "imagem", "ambos"] = "texto"
+    politica_ocr: Literal["revisao", "estrita"] = "revisao"
 
     model_config = ConfigDict(
         json_schema_extra={
@@ -80,6 +83,7 @@ class EntradaPredicao(Entrada):
 class Predicao(BaseModel):
     doc: str
     confidence: float
+    aviso_ocr: str | None = None
 
 
 class PredicaoConjunta(BaseModel):
@@ -132,7 +136,7 @@ def ler_imagem(entrada: Entrada):
     }
 
 
-def prever_texto(dados: bytes) -> Predicao:
+def prever_texto(dados: bytes, politica_ocr: Literal["revisao", "estrita"] = "revisao") -> Predicao:
     """Executa o pipeline da primeira etapa, com OCR e a Árvore de Decisão."""
     try:
         tabela = extrator.preparar_entrada(dados, modelo_salvo["colunas_entrada"])
@@ -150,7 +154,8 @@ def prever_texto(dados: bytes) -> Predicao:
     probabilidades = pipeline.predict_proba(tabela)[0]
     # A decisão usa os pesos do treino. A resposta usa a probabilidade da classe escolhida.
     indice = int(np.argmax(probabilidades * modelo_salvo["pesos_decisao"]))
-    # Exige algum indício de identidade antes de aceitar uma classe de RG.
+    # Verifica os indícios de identidade identificados pelo OCR.
+    # A regra antiga pode ser reproduzida com politica_ocr="estrita".
     campos_rg = [
         "texto_titulo_identidade_flexivel",
         "termo_identidade_nacional",
@@ -161,12 +166,26 @@ def prever_texto(dados: bytes) -> Predicao:
     tem_indicio_rg = sinais[campos_rg].any() or (
         sinais["ocr_filiacao"] and sinais["ocr_naturalidade"]
     )
+    aviso_ocr = None
+    classe_prevista = modelo_salvo["classes"][int(pipeline.classes_[indice])]
     if not tem_indicio_rg:
-        classe_invalida = modelo_salvo["classes"].index("Invalido")
-        indice = int(np.flatnonzero(pipeline.classes_ == classe_invalida)[0])
+        if politica_ocr == "estrita":
+            # Reproduz a decisão da versão anterior sem alterar o modelo treinado.
+            classe_invalida = modelo_salvo["classes"].index("Invalido")
+            indice = int(np.flatnonzero(pipeline.classes_ == classe_invalida)[0])
+        elif classe_prevista != "Invalido":
+            # Não converter uma previsão de RG em Invalido apenas por falha lexical.
+            aviso_ocr = (
+                "OCR sem indícios textuais suficientes de identidade. "
+                "Revisão manual necessária; a previsão não comprova autenticidade."
+            )
 
     classe = int(pipeline.classes_[indice])
-    return Predicao(doc=modelo_salvo["classes"][classe], confidence=float(probabilidades[indice]))
+    return Predicao(
+        doc=modelo_salvo["classes"][classe],
+        confidence=float(probabilidades[indice]),
+        aviso_ocr=aviso_ocr,
+    )
 
 
 def prever_imagem(dados: bytes) -> Predicao:
@@ -181,12 +200,14 @@ def prever_imagem(dados: bytes) -> Predicao:
     return Predicao(doc=classe, confidence=confianca)
 
 
-@app.post("/predict", response_model=Predicao | PredicaoConjunta)
+@app.post("/predict", response_model=Predicao | PredicaoConjunta, response_model_exclude_none=True)
 def prever_documento(entrada: EntradaPredicao) -> Predicao | PredicaoConjunta:
     """Seleciona o modelo de texto, imagem ou os dois modelos.
 
-    O campo modo é opcional e mantém a classificação da primeira etapa como padrão.
-    No modo ambos, as previsões são apresentadas separadamente.
+    O campo modo é opcional (padrão: texto). No modo ambos, as previsões são separadas.
+    politica_ocr="revisao" preserva a classe escolhida pela árvore e sinaliza a falta de indícios.
+    Use politica_ocr="estrita" para reproduzir a rejeição automática da API anterior.
+    A política não modifica o resultado do modo imagem.
     """
     # O download é realizado uma única vez, inclusive no modo ambos.
     dados = obter_bytes(entrada.fonte.strip())
@@ -194,10 +215,10 @@ def prever_documento(entrada: EntradaPredicao) -> Predicao | PredicaoConjunta:
     # Limita a concorrência das classificações intensivas em memória no Render.
     with ACESSO_CLASSIFICACAO:
         if entrada.modo == "texto":
-            return prever_texto(dados)
+            return prever_texto(dados, entrada.politica_ocr)
         if entrada.modo == "imagem":
             return prever_imagem(dados)
         return PredicaoConjunta(
-            texto=prever_texto(dados),
+            texto=prever_texto(dados, entrada.politica_ocr),
             imagem=prever_imagem(dados),
         )

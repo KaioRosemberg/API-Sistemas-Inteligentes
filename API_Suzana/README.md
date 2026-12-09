@@ -42,7 +42,7 @@ Recebe `fonte` (URL pública HTTP/HTTPS ou imagem em Base64) e retorna as dimens
 
 ### POST /predict
 
-Recebe `fonte` e o campo opcional `modo`. Os valores permitidos são `texto`, `imagem` e `ambos`. O padrão é `texto`, preservando a chamada da primeira etapa.
+Recebe `fonte` e o campo opcional `modo`. Os valores permitidos são `texto`, `imagem` e `ambos`. O padrão é `texto`. O campo opcional `politica_ocr` controla o pós-processamento do modelo de texto. A política padrão é `revisao`; `estrita` reproduz a rejeição automática existente na primeira etapa.
 
 Exemplo de execução apenas por imagem:
 
@@ -89,6 +89,18 @@ Exemplo do formato de resposta (valores ilustrativos):
 A confiança é a pontuação do modelo para sua classe escolhida. As pontuações dos dois modelos não são combinadas. Uma imagem pode receber classificações diferentes pelos dois métodos.
 
 Também é possível enviar um campo `fonte` contendo uma imagem em Base64, incluindo o prefixo `data:image/...;base64,`. As URLs utilizadas devem apontar para endereços públicos. Um modo inválido é rejeitado pela validação de entrada da API.
+
+### Política de revisão do OCR (versão 0.2.1)
+
+A Árvore de Decisão treinada, suas características e seus pesos de decisão são os mesmos da primeira etapa. A política padrão `revisao` deixa de substituir automaticamente uma previsão de RG pela classe `Invalido` apenas porque o OCR não reconheceu determinados termos de identidade. Nessa situação a resposta de texto inclui o campo `aviso_ocr`, que indica a necessidade de revisão manual. O campo é omitido quando não há esse aviso; as respostas do modelo de imagem permanecem iguais.
+
+A política `estrita` mantém disponível a regra de rejeição original. Para reproduzi-la, inclua `"politica_ocr": "estrita"` no JSON de entrada. O campo também é aceito no modo `ambos`, afetando somente a previsão do modelo de texto.
+
+A mudança foi motivada por uma análise diagnóstica em 43 imagens da validação da etapa de visão: acurácia de 86,05% com a regra e 93,02% com a previsão da árvore; recalls respectivos (RG antigo, RG novo e inválido) de 73,33%, 85,71% e 100% contra 93,33%, 92,86% e 92,86%.
+
+No conjunto de 59 imagens do teste da etapa de visão, a comparação exploratória indicou acurácia de 72,88% com a regra estrita e 93,22% com revisão; recalls de 68,18%, 57,89% e 94,44% contra 100%, 94,74% e 83,33%. A classe inválida apresenta um trade-off: a regra estrita reduz falsas aceitações, mas rejeita mais RGs válidos. Esses resultados não substituem o relatório original da primeira etapa nem constituem uma avaliação independente do modelo de texto, devido à possível sobreposição com seus dados de treinamento.
+
+A classificação é acadêmica e não autentica documentos. O aviso exige revisão humana antes de uma decisão de validade.
 
 ## Publicação no Render
 
