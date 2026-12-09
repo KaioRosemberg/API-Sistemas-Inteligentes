@@ -4,6 +4,8 @@ from http.client import HTTPException as ErroDeConexao
 from importlib import import_module
 from io import BytesIO
 from pathlib import Path
+from threading import Lock
+from typing import Literal
 
 import joblib
 import numpy as np
@@ -13,13 +15,23 @@ from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
 from baixar_imagem import baixar_imagem
+import classificar_imagem
 
 extrator = import_module("1_extrair_features")
 
 
-app = FastAPI(title="API de leitura e classificação de documentos")
+app = FastAPI(
+    title="API de leitura e classificação de documentos",
+    description=(
+        "Classifica RG antigo, RG novo e documentos inválidos. "
+        "O modo texto utiliza o modelo da primeira etapa (OCR e Árvore de Decisão); "
+        "o modo imagem utiliza o MobileNetV2; o modo ambos retorna as duas previsões."
+    ),
+    version="0.2.0",
+)
 PASTA_PROJETO = Path(__file__).resolve().parent
 LIMITE_BYTES = 10 * 1024 * 1024
+ACESSO_CLASSIFICACAO = Lock()
 
 
 def configurar_tesseract():
@@ -52,9 +64,27 @@ class Entrada(BaseModel):
     )
 
 
+class EntradaPredicao(Entrada):
+    modo: Literal["texto", "imagem", "ambos"] = "texto"
+
+    model_config = ConfigDict(
+        json_schema_extra={
+            "examples": [
+                {"fonte": "https://www.python.org/static/community_logos/python-logo.png", "modo": modo}
+                for modo in ("texto", "imagem", "ambos")
+            ]
+        }
+    )
+
+
 class Predicao(BaseModel):
     doc: str
     confidence: float
+
+
+class PredicaoConjunta(BaseModel):
+    texto: Predicao
+    imagem: Predicao
 
 
 def obter_bytes(fonte: str) -> bytes:
@@ -102,10 +132,8 @@ def ler_imagem(entrada: Entrada):
     }
 
 
-@app.post("/predict", response_model=Predicao)
-def prever_documento(entrada: Entrada) -> Predicao:
-    """Lê a imagem, extrai as características e aplica a Árvore de Decisão."""
-    dados = obter_bytes(entrada.fonte.strip())
+def prever_texto(dados: bytes) -> Predicao:
+    """Executa o pipeline da primeira etapa, com OCR e a Árvore de Decisão."""
     try:
         tabela = extrator.preparar_entrada(dados, modelo_salvo["colunas_entrada"])
     except extrator.ImagemInvalida as erro:
@@ -139,3 +167,37 @@ def prever_documento(entrada: Entrada) -> Predicao:
 
     classe = int(pipeline.classes_[indice])
     return Predicao(doc=modelo_salvo["classes"][classe], confidence=float(probabilidades[indice]))
+
+
+def prever_imagem(dados: bytes) -> Predicao:
+    """Executa somente a rede neural de visão computacional."""
+    try:
+        classe, confianca = classificar_imagem.classificar(dados)
+    except classificar_imagem.ImagemInvalida as erro:
+        raise HTTPException(400, str(erro)) from erro
+    except classificar_imagem.ModeloImagemIndisponivel as erro:
+        raise HTTPException(503, str(erro)) from erro
+
+    return Predicao(doc=classe, confidence=confianca)
+
+
+@app.post("/predict", response_model=Predicao | PredicaoConjunta)
+def prever_documento(entrada: EntradaPredicao) -> Predicao | PredicaoConjunta:
+    """Seleciona o modelo de texto, imagem ou os dois modelos.
+
+    O campo modo é opcional e mantém a classificação da primeira etapa como padrão.
+    No modo ambos, as previsões são apresentadas separadamente.
+    """
+    # O download é realizado uma única vez, inclusive no modo ambos.
+    dados = obter_bytes(entrada.fonte.strip())
+
+    # Limita a concorrência das classificações intensivas em memória no Render.
+    with ACESSO_CLASSIFICACAO:
+        if entrada.modo == "texto":
+            return prever_texto(dados)
+        if entrada.modo == "imagem":
+            return prever_imagem(dados)
+        return PredicaoConjunta(
+            texto=prever_texto(dados),
+            imagem=prever_imagem(dados),
+        )

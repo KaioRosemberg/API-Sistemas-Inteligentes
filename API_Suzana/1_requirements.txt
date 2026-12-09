@@ -10,3 +10,4 @@ pytesseract==0.3.13
 scikit-learn==1.8.0
 joblib==1.5.3
 urllib3>=2.5,<3
+ai-edge-litert==2.4.1
