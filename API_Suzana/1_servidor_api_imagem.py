@@ -5,12 +5,12 @@ from importlib import import_module
 from io import BytesIO
 from pathlib import Path
 from threading import Lock
-from typing import Literal
+from typing import Annotated, Literal
 
 import joblib
 import numpy as np
 import pytesseract
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from PIL import Image
 from pydantic import BaseModel, ConfigDict
 
@@ -27,9 +27,10 @@ app = FastAPI(
         "O modo texto utiliza o modelo da primeira etapa (OCR e Árvore de Decisão); "
         "o modo imagem utiliza o MobileNetV2; o modo ambos retorna as duas previsões. "
         "Na política de revisão, a ausência de indícios no OCR gera um aviso, sem alterar a classe. "
+        "Use /predict para URL ou Base64 e /predict-upload para enviar um arquivo. "
         "A classificação não comprova a autenticidade do documento."
     ),
-    version="0.2.1",
+    version="0.2.2",
 )
 PASTA_PROJETO = Path(__file__).resolve().parent
 LIMITE_BYTES = 10 * 1024 * 1024
@@ -200,6 +201,24 @@ def prever_imagem(dados: bytes) -> Predicao:
     return Predicao(doc=classe, confidence=confianca)
 
 
+def classificar_dados(
+    dados: bytes,
+    modo: Literal["texto", "imagem", "ambos"],
+    politica_ocr: Literal["revisao", "estrita"],
+) -> Predicao | PredicaoConjunta:
+    """Executa o classificador selecionado, independentemente do formato de envio."""
+    # Limita a concorrência das classificações intensivas em memória no Render.
+    with ACESSO_CLASSIFICACAO:
+        if modo == "texto":
+            return prever_texto(dados, politica_ocr)
+        if modo == "imagem":
+            return prever_imagem(dados)
+        return PredicaoConjunta(
+            texto=prever_texto(dados, politica_ocr),
+            imagem=prever_imagem(dados),
+        )
+
+
 @app.post("/predict", response_model=Predicao | PredicaoConjunta, response_model_exclude_none=True)
 def prever_documento(entrada: EntradaPredicao) -> Predicao | PredicaoConjunta:
     """Seleciona o modelo de texto, imagem ou os dois modelos.
@@ -212,13 +231,37 @@ def prever_documento(entrada: EntradaPredicao) -> Predicao | PredicaoConjunta:
     # O download é realizado uma única vez, inclusive no modo ambos.
     dados = obter_bytes(entrada.fonte.strip())
 
-    # Limita a concorrência das classificações intensivas em memória no Render.
-    with ACESSO_CLASSIFICACAO:
-        if entrada.modo == "texto":
-            return prever_texto(dados, entrada.politica_ocr)
-        if entrada.modo == "imagem":
-            return prever_imagem(dados)
-        return PredicaoConjunta(
-            texto=prever_texto(dados, entrada.politica_ocr),
-            imagem=prever_imagem(dados),
-        )
+    return classificar_dados(dados, entrada.modo, entrada.politica_ocr)
+
+@app.post(
+    "/predict-upload",
+    response_model=Predicao | PredicaoConjunta,
+    response_model_exclude_none=True,
+)
+def prever_documento_upload(
+    arquivo: Annotated[UploadFile, File(description="Imagem do documento, até 10 MB.", json_schema_extra={"format": "binary"})],
+    modo: Annotated[Literal["texto", "imagem", "ambos"], Form(description="Modelo de classificação.")] = "texto",
+    politica_ocr: Annotated[Literal["revisao", "estrita"], Form(description="Política do modelo de texto.")] = "revisao",
+) -> Predicao | PredicaoConjunta:
+    """Classifica uma imagem enviada diretamente como arquivo (multipart/form-data).
+
+    No Swagger, selecione o arquivo e o modo de classificação. A saída segue
+    o mesmo formato da rota /predict, sem precisar converter a imagem em Base64.
+    """
+    try:
+        # Lê no máximo 10 MB + 1 byte para identificar arquivos acima do limite.
+        dados = arquivo.file.read(LIMITE_BYTES + 1)
+    except OSError as erro:
+        raise HTTPException(400, "Não foi possível ler o arquivo enviado.") from erro
+    finally:
+        arquivo.file.close()
+
+    if not dados:
+        raise HTTPException(400, "O arquivo enviado está vazio.")
+    if len(dados) > LIMITE_BYTES:
+        raise HTTPException(413, "A imagem deve ter até 10 MB.")
+
+    # A leitura real dos bytes pelos classificadores valida se o arquivo é uma imagem.
+    # Não confiamos apenas no nome ou na extensão informada pelo cliente.
+    return classificar_dados(dados, modo, politica_ocr)
+
